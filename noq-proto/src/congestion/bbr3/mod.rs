@@ -1650,6 +1650,16 @@ impl Bbr3 {
         self.cwnd_limited_this_round = true;
     }
 
+    /// equivalent to MarkConnectionAppLimited <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
+    ///
+    /// A full window means the connection is window-limited, not starved, so it marks nothing.
+    fn on_app_limited(&mut self, in_flight: u64) {
+        if in_flight >= self.cwnd {
+            return;
+        }
+        self.app_limited = Ord::max(self.delivered + in_flight, 1);
+    }
+
     /// UpdateRateSample accumulates `C.delivered` and `C.delivered_time` for every ACKed packet,
     /// independently of the newest-packet branch that folds the rate sample into the model, so
     /// neither may be conditional on a rate sample already existing.
@@ -1734,16 +1744,17 @@ impl Bbr3 {
         &mut self,
         _now: Instant,
         in_flight: u64,
-        app_limited: bool,
+        _app_limited: bool,
         largest_packet_num_acked: Option<u64>,
         _space: SpaceKind,
     ) {
         self.inflight = in_flight;
         if largest_packet_num_acked.is_some() {
+            // GenerateRateSample only clears an ended app-limited phase. Starting a new one is
+            // CheckIfApplicationLimited's job, handled by `on_app_limited` on the empty transmit
+            // poll after the ACK with the up-to-date `in_flight`.
             if self.app_limited != 0 && self.delivered > self.app_limited {
                 self.app_limited = 0;
-            } else if app_limited {
-                self.app_limited = Ord::max(self.delivered + self.inflight, 1);
             }
             let round_count = self.round_count;
             for packets in self.packets.iter_mut() {
@@ -1931,6 +1942,10 @@ impl Controller for Bbr3 {
 
     fn on_cwnd_limited(&mut self) {
         Self::on_cwnd_limited(self);
+    }
+
+    fn on_app_limited(&mut self, in_flight: u64) {
+        Self::on_app_limited(self, in_flight);
     }
 
     fn on_ack(

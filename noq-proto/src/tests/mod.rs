@@ -6207,3 +6207,219 @@ fn tiny_receive_buffer_disables_sending() {
     assert_matches!(pair.poll(Server), Some(Event::DatagramReceived));
     assert_eq!(pair.datagrams(Server).recv(), Some(Bytes::new()));
 }
+
+/// Drive both endpoints (including keep-alive timers) until virtual time reaches `target`.
+fn drive_until(pair: &mut ConnPair, target: Instant) {
+    loop {
+        pair.drive_client();
+        pair.drive_server();
+        let next = match (pair.client.next_wakeup(), pair.server.next_wakeup()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next {
+            Some(t) if t <= target => {
+                pair.time = pair.time.max(t);
+            }
+            _ => {
+                pair.time = pair.time.max(target);
+                pair.drive_client();
+                pair.drive_server();
+                break;
+            }
+        }
+    }
+}
+
+/// Transfer `total_bytes` from `Client` to `Server` on a single unidirectional stream and return
+/// the simulated elapsed time.
+fn transfer_uni_bulk(
+    pair: &mut ConnPair,
+    total_bytes: usize,
+) -> Result<Duration, testresult::TestError> {
+    let start = pair.time;
+    let client_stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    let mut bytes_to_send = total_bytes;
+    let mut bytes_received = 0;
+
+    send_bytes(pair.send_stream(Client, client_stream), &mut bytes_to_send)?;
+    if bytes_to_send == 0 {
+        pair.send_stream(Client, client_stream).finish()?;
+    }
+
+    let mut server_stream = None;
+    let mut steps = 0usize;
+    while bytes_received < total_bytes {
+        if bytes_to_send > 0 {
+            send_bytes(pair.send_stream(Client, client_stream), &mut bytes_to_send)?;
+            if bytes_to_send == 0 {
+                pair.send_stream(Client, client_stream).finish()?;
+            }
+        }
+        if server_stream.is_none() {
+            while let Some(s) = pair.streams(Server).accept(Dir::Uni) {
+                server_stream = Some(s);
+            }
+        }
+        if let Some(s) = server_stream {
+            recv_bytes(pair.recv_stream(Server, s), &mut bytes_received);
+        }
+        pair.drive_client();
+        pair.drive_server();
+        if bytes_received >= total_bytes {
+            break;
+        }
+        assert!(pair.advance_time(), "stalled before transfer completed");
+        steps += 1;
+        assert!(
+            steps < 200_000,
+            "transfer stalled after {steps} steps ({bytes_received}/{total_bytes} bytes, elapsed={:?})",
+            pair.time - start
+        );
+    }
+
+    assert_eq!(bytes_to_send, 0);
+    assert_eq!(bytes_received, total_bytes);
+    Ok(pair.time.saturating_duration_since(start))
+}
+
+#[test]
+fn bbr3_cold_sparse_traffic_before_first_bulk_keeps_startup() -> TestResult {
+    const LINK_BPS: u64 = 5_000_000; // 40 Mbps
+    const BULK_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+
+    let _guard = subscribe();
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg
+        .congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()))
+        .keep_alive_interval(Some(Duration::from_secs(2)))
+        .max_idle_timeout(Some(Duration::from_secs(600).try_into()?))
+        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .send_window(16 * 1024 * 1024)
+        .mtu_discovery_config(None);
+
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(transport_cfg)
+        .with_routes(BwLimitedRouting::new(
+            Pair::CLIENT_ADDR,
+            Pair::SERVER_ADDR,
+            Instant::now(),
+            BwLimitConfig {
+                bytes_per_second: LINK_BPS,
+                buffer_size: 500_000,
+                latency: Duration::from_millis(250), // 500 ms RTT
+            },
+        ))
+        .connect();
+
+    // Simulate 30s of cold-start sparse traffic (400 B messages every 2s + keepalives)
+    // before any bulk data is ever sent on the connection.
+    for _ in 0..15 {
+        let next = pair.time + Duration::from_secs(2);
+        let s = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, s).write(&[0x55; 400])?;
+        pair.send_stream(Client, s).finish()?;
+        drive_until(&mut pair, next);
+        while let Some(rs) = pair.streams(Server).accept(Dir::Uni) {
+            let mut n = 0;
+            recv_bytes(pair.recv_stream(Server, rs), &mut n);
+        }
+    }
+
+    let pre = pair.conn_mut(Client).path_stats(PathId::ZERO).unwrap();
+    let bulk_elapsed = transfer_uni_bulk(&mut pair, BULK_BYTES)?;
+    let post = pair.conn_mut(Client).path_stats(PathId::ZERO).unwrap();
+
+    info!(
+        pre_cwnd = pre.cwnd,
+        pre_bw = ?pre.bandwidth_estimate,
+        ?bulk_elapsed,
+        post_cwnd = post.cwnd,
+        post_bw = ?post.bandwidth_estimate,
+        "bbr3 cold sparse -> bulk"
+    );
+
+    assert!(
+        bulk_elapsed < Duration::from_secs(8),
+        "cold sparse traffic caused BBRv3 to exit Startup prematurely: 2 MiB took {bulk_elapsed:?} (pre cwnd={}, post cwnd={}, post bw={:?})",
+        pre.cwnd,
+        post.cwnd,
+        post.bandwidth_estimate,
+    );
+    assert!(
+        post.cwnd >= 500_000,
+        "post-bulk cwnd collapsed to {} (expected >= 500_000 on 40 Mbps x 500 ms path)",
+        post.cwnd,
+    );
+    Ok(())
+}
+
+#[test]
+fn bbr3_keepalives_after_bulk_preserve_bandwidth_estimate() -> TestResult {
+    const LINK_BPS: u64 = 1_250_000; // 10 Mbps
+    const BULK_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+
+    let _guard = subscribe();
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg
+        .congestion_controller_factory(Arc::new(crate::congestion::Bbr3Config::default()))
+        .keep_alive_interval(Some(Duration::from_secs(1)))
+        .max_idle_timeout(Some(Duration::from_secs(600).try_into()?))
+        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .send_window(16 * 1024 * 1024)
+        .mtu_discovery_config(None);
+
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(transport_cfg)
+        .with_routes(BwLimitedRouting::new(
+            Pair::CLIENT_ADDR,
+            Pair::SERVER_ADDR,
+            Instant::now(),
+            BwLimitConfig {
+                bytes_per_second: LINK_BPS,
+                buffer_size: 100_000,
+                latency: Duration::from_millis(20), // 40 ms RTT
+            },
+        ))
+        .connect();
+
+    // Phase 1: Establish true path bandwidth via a bulk transfer.
+    let bulk1_elapsed = transfer_uni_bulk(&mut pair, BULK_BYTES)?;
+    let after_bulk1 = pair.conn_mut(Client).path_stats(PathId::ZERO).unwrap();
+    let learned_bw = after_bulk1
+        .bandwidth_estimate
+        .expect("BBRv3 should estimate bandwidth after 2 MiB transfer");
+
+    // Phase 2: Go idle for 60s with 1s keepalives.
+    let idle_end = pair.time + Duration::from_secs(60);
+    drive_until(&mut pair, idle_end);
+    let after_idle = pair.conn_mut(Client).path_stats(PathId::ZERO).unwrap();
+    let idle_bw = after_idle.bandwidth_estimate.unwrap_or(0);
+
+    // Phase 3: Send another 2 MiB bulk transfer.
+    let bulk2_elapsed = transfer_uni_bulk(&mut pair, BULK_BYTES)?;
+    let after_bulk2 = pair.conn_mut(Client).path_stats(PathId::ZERO).unwrap();
+
+    info!(
+        ?bulk1_elapsed,
+        learned_bw,
+        pings = after_idle.frame_tx.ping,
+        idle_bw,
+        idle_cwnd = after_idle.cwnd,
+        ?bulk2_elapsed,
+        post_bw = ?after_bulk2.bandwidth_estimate,
+        "bbr3 bulk -> keepalives -> bulk"
+    );
+
+    assert!(
+        idle_bw >= learned_bw / 2,
+        "keepalives collapsed bandwidth_estimate from {learned_bw} bps to {idle_bw} bps"
+    );
+    assert!(
+        bulk2_elapsed < Duration::from_secs(3),
+        "post-idle 2 MiB transfer degraded to {bulk2_elapsed:?} (bulk1 was {bulk1_elapsed:?})"
+    );
+    Ok(())
+}

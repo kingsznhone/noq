@@ -29,6 +29,15 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     /// the congestion window at this point in the current round trip.
     fn on_cwnd_limited(&mut self) {}
 
+    /// The path had nothing to send and was not blocked by pacing or congestion control
+    ///
+    /// Called on empty transmit polls so controllers can mark an application-limited phase
+    /// immediately instead of waiting for a future ACK (which will never arrive once `in_flight`
+    /// reaches zero). Implementations should ignore the signal when `in_flight` already fills the
+    /// congestion window.
+    #[allow(unused_variables)]
+    fn on_app_limited(&mut self, in_flight: u64) {}
+
     /// Packet deliveries were confirmed
     ///
     /// `app_limited` indicates whether the connection was blocked on outgoing
